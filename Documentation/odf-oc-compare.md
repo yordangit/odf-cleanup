@@ -314,7 +314,7 @@ Script generation defaults to actually completing the cleanup rather than just p
     - fencing metadata found, embedded GUID matches an active namespace → **REVIEW** (lab still exists)
     - fencing metadata found, embedded GUID matches no active namespace → **SAFE TO DELETE** (the whole lab is gone - the guest-internal PVC namespace/name is irrelevant)
     - no fencing metadata at all → **REVIEW** (absence isn't evidence either way)
-- **ERROR Handling:** Graceful handling of analysis failures
+- **ERROR Handling:** if opening the image itself fails (not just the ownership check), `_check_phantom_entry()` checks for a known corruption pattern - `rbd_id.<name>` exists but `rbd_header.<id>` is missing, i.e. no real image data behind it. A confirmed phantom is **SAFE TO DELETE** (nothing to weigh ownership of); anything else stays **ERROR - could not analyze**. `odf-descendant-reaper.py`'s `CL_CLEANUP_LIST` mode already self-heals phantom entries, so this is enough to get them auto-cleaned instead of silently falling out of the generated script.
 
 #### **Key Point:**
 Parentless analysis no longer treats "zero RBD children" as sufficient grounds for deletion. csi-snap is cross-checked against real `VolumeSnapshotContent` objects on the host; csi-vol relies on Ceph-CSI's own fencing metadata instead, since the host has no way to see a guest cluster's own `PersistentVolume` objects.

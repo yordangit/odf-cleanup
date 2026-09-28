@@ -22,6 +22,7 @@ import rbd
 import rados
 import os
 import re
+import struct
 import urllib3
 from typing import List, Dict, Set, Optional
 from datetime import datetime
@@ -530,7 +531,14 @@ class OdfOpenShiftComparator:
         except Exception as e:
             if self.debug:
                 print(f"      Warning: Could not analyze children for {csi_snap_name}: {e}")
-            analysis['recommendation'] = 'ERROR - could not analyze'
+            phantom_id = self._check_phantom_entry(csi_snap_name)
+            if phantom_id:
+                analysis['recommendation'] = (
+                    f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
+                    f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
+                )
+            else:
+                analysis['recommendation'] = 'ERROR - could not analyze'
         
         self.parentless_csi_snaps[csi_snap_name] = analysis
 
@@ -620,10 +628,38 @@ class OdfOpenShiftComparator:
         except Exception as e:
             if self.debug:
                 print(f"      Warning: Could not analyze children for {csi_vol_name}: {e}")
-            analysis['recommendation'] = 'ERROR - could not analyze'
+            phantom_id = self._check_phantom_entry(csi_vol_name)
+            if phantom_id:
+                analysis['recommendation'] = (
+                    f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
+                    f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
+                )
+            else:
+                analysis['recommendation'] = 'ERROR - could not analyze'
 
         self.parentless_csi_vols[csi_vol_name] = analysis
     
+    def _check_phantom_entry(self, image_name: str) -> Optional[str]:
+        """Detect a known corruption pattern: rbd_id.<name> exists and resolves
+        to an internal id, but that id's rbd_header object is missing - i.e.
+        no real image data behind it, just a dangling directory pointer."""
+        id_obj = f"rbd_id.{image_name}"
+        try:
+            self.ioctx.stat(id_obj)
+        except Exception:
+            return None
+        try:
+            raw = self.ioctx.read(id_obj, length=4096)
+            length = struct.unpack('<I', raw[:4])[0]
+            image_id = raw[4:4 + length].decode('utf-8', errors='replace')
+        except Exception:
+            return None
+        try:
+            self.ioctx.stat(f"rbd_header.{image_id}")
+            return None  # header exists, not a phantom
+        except Exception:
+            return image_id
+
     def _extract_guid_from_name(self, name: str) -> Optional[str]:
         """Extract GUID from any image name using the standard pattern"""
         match = VOLUME_GUID_PATTERN.search(name)
