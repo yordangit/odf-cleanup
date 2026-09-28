@@ -534,38 +534,6 @@ class OdfOpenShiftComparator:
         
         self.parentless_csi_snaps[csi_snap_name] = analysis
 
-    def _check_csi_vol_k8s_ownership(self, csi_vol_name: str) -> Dict:
-        """Match csi-vol's UUID against PV volumeHandles to check real ownership.
-        Returns {'checked', 'found', 'namespace', 'namespace_active', 'pv_name'}."""
-        result = {'checked': False, 'found': False, 'namespace': None,
-                  'namespace_active': None, 'pv_name': None}
-
-        if self.persistent_volumes is None:
-            return result  # couldn't load PVs at all - stays unchecked, caller should fail safe
-
-        result['checked'] = True
-
-        match = re.search(r'csi-vol-([a-f0-9-]+)', csi_vol_name)
-        if not match:
-            return result
-        vol_uuid = match.group(1)
-
-        for pv in self.persistent_volumes:
-            spec = pv.get('spec') or {}
-            csi = spec.get('csi') or {}
-            handle = csi.get('volume_handle') or ''
-            if vol_uuid in handle:
-                result['found'] = True
-                result['pv_name'] = (pv.get('metadata') or {}).get('name')
-                claim_ref = spec.get('claim_ref') or {}
-                namespace = claim_ref.get('namespace')
-                result['namespace'] = namespace
-                if namespace:
-                    result['namespace_active'] = namespace in self.all_namespace_names
-                break
-
-        return result
-
     def _check_fencing_key_guid(self, img) -> Dict:
         """Check Ceph-CSI NetworkFence metadata (FENCING_KEY_MARKERS) for a
         GUID embedded in the node name. Returns {'found', 'guid_active', 'node', 'guid'}."""
@@ -603,7 +571,6 @@ class OdfOpenShiftComparator:
             'total_children': 0,
             'has_active_children': False,
             'recommendation': 'unknown',
-            'k8s_check': None,
             'rbd_namespace': self._current_rbd_namespace,
         }
 
@@ -630,49 +597,22 @@ class OdfOpenShiftComparator:
                 elif analysis['orphaned_child_guids']:
                     analysis['recommendation'] = 'REVIEW - has orphaned children only'
                 elif analysis['total_children'] == 0:
-                    # Zero RBD children doesn't mean zero owners - a PV can
-                    # still point at this csi-vol. Verify against real k8s objects.
-                    k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
-                    analysis['k8s_check'] = k8s_check
-                    if not k8s_check['checked']:
+                    fencing = self._check_fencing_key_guid(img)
+                    if fencing['found'] and fencing['guid_active']:
                         analysis['recommendation'] = (
-                            'REVIEW - no RBD children, but could not verify '
-                            'PersistentVolume ownership (see errors above)'
+                            f"REVIEW - no RBD children, fencing metadata's node "
+                            f"'{fencing['node']}' matches active GUID '{fencing['guid']}' "
+                            f"- lab still exists"
                         )
-                    elif k8s_check['found'] and k8s_check['namespace_active']:
+                    elif fencing['found']:
                         analysis['recommendation'] = (
-                            f"KEEP - no RBD children, but still referenced by "
-                            f"PersistentVolume {k8s_check['pv_name']} "
-                            f"in active namespace {k8s_check['namespace']}"
+                            f"SAFE TO DELETE - no RBD children, fencing metadata's node "
+                            f"'{fencing['node']}' matches no active GUID"
                         )
-                    elif k8s_check['found']:
-                        ns_desc = k8s_check['namespace'] or 'unknown namespace'
-                        analysis['recommendation'] = (
-                            f"REVIEW - no RBD children, referenced by PersistentVolume "
-                            f"{k8s_check['pv_name']} in orphaned namespace {ns_desc} "
-                            f"(delete the PersistentVolume too)"
-                        )
-                    elif self.pool_name == 'ocpv-tenants':
-                        fencing = self._check_fencing_key_guid(img)
-                        if fencing['found'] and fencing['guid_active']:
-                            analysis['recommendation'] = (
-                                f"REVIEW - no RBD children, no PV reference found, but fencing "
-                                f"metadata's node '{fencing['node']}' matches active GUID "
-                                f"'{fencing['guid']}' - lab still exists"
-                            )
-                        elif fencing['found']:
-                            analysis['recommendation'] = (
-                                f"SAFE TO DELETE - no RBD children, no PV reference found, "
-                                f"fencing metadata's node '{fencing['node']}' matches no active GUID"
-                            )
-                        else:
-                            analysis['recommendation'] = (
-                                'REVIEW - no RBD children, no PersistentVolume reference found, '
-                                'and no fencing metadata to check - cannot verify guest-cluster ownership'
-                            )
                     else:
                         analysis['recommendation'] = (
-                            'SAFE TO DELETE - no RBD children, no PersistentVolume reference found'
+                            'REVIEW - no RBD children, no fencing metadata to check - '
+                            'cannot verify guest-cluster ownership'
                         )
                 else:
                     analysis['recommendation'] = 'REVIEW - children have no GUID pattern'
@@ -1007,14 +947,17 @@ class OdfOpenShiftComparator:
     def generate_cleanup_script(self, output_file: str = "cleanup_orphaned_guids.sh"):
         """Generate bash script for automated cleanup"""
         safe_csi_leftovers_by_ns: Dict[str, List[str]] = {}
+        safe_snaps = safe_vols = 0
         for n, a in self.parentless_csi_snaps.items():
             if a['recommendation'].startswith('SAFE TO DELETE'):
                 safe_csi_leftovers_by_ns.setdefault(a.get('rbd_namespace', ''), []).append(n)
+                safe_snaps += 1
         for n, a in self.parentless_csi_vols.items():
             if a['recommendation'].startswith('SAFE TO DELETE'):
                 safe_csi_leftovers_by_ns.setdefault(a.get('rbd_namespace', ''), []).append(n)
+                safe_vols += 1
         safe_csi_leftovers_by_ns = {ns: sorted(names) for ns, names in sorted(safe_csi_leftovers_by_ns.items())}
-        safe_csi_leftovers_total = sum(len(names) for names in safe_csi_leftovers_by_ns.values())
+        safe_csi_leftovers_total = safe_snaps + safe_vols
 
         if not self.orphaned_guids and not safe_csi_leftovers_total and not self.empty_rbd_namespaces:
             print("No orphaned GUIDs, safe CSI leftovers, or empty RBD namespaces found - no cleanup script needed")
@@ -1060,7 +1003,7 @@ class OdfOpenShiftComparator:
                 ns_export = f'export CL_RBD_NAMESPACE="{ns}"' if ns else 'unset CL_RBD_NAMESPACE'
                 ns_label = f" (RBD namespace: {ns})" if ns else ""
                 blocks.append(f'''
-echo "=== Cleaning up {len(names)} parentless CSI leftover(s){ns_label} (k8s ownership verified) ==="
+echo "=== Cleaning up {len(names)} parentless CSI leftover(s){ns_label} - see odf-oc-compare.py report for per-item reasoning ==="
 CSI_LEFTOVERS_FILE="csi_leftovers_safe_to_delete_{i}.txt"
 cat > "$CSI_LEFTOVERS_FILE" <<'CSILIST'
 {leftover_lines}
@@ -1249,7 +1192,9 @@ fi
             print(f"  Contains {len(self.orphaned_guids)} orphaned GUIDs" +
                   (f" ({total_namespaced} in named RBD namespaces)" if total_namespaced else ""))
             if safe_csi_leftovers_total:
-                print(f"  Plus {safe_csi_leftovers_total} parentless csi-snap/csi-vol leftover(s) (k8s ownership verified)")
+                print(f"  Plus {safe_csi_leftovers_total} parentless leftover(s): "
+                      f"{safe_snaps} csi-snap (no VolumeSnapshotContent found), "
+                      f"{safe_vols} csi-vol (owning lab's namespace no longer exists)")
             if self.empty_rbd_namespaces:
                 print(f"  Plus {len(self.empty_rbd_namespaces)} empty RBD namespace(s) to remove")
             print(f"  Run with: ./{output_file}")

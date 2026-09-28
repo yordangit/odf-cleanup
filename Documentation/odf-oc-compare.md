@@ -304,21 +304,20 @@ Script generation defaults to actually completing the cleanup rather than just p
 - **Child-Based Classification:** Determine safety based on child image activity first
 - **KEEP Recommendation:** If any children belong to active namespaces
 - **REVIEW Recommendation:** If children exist but are orphaned
-- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners - a live `VolumeSnapshot`/PV can still reference this image with no clone ever made from it, so `_check_csi_snap_k8s_ownership()`/`_check_csi_vol_k8s_ownership()` decides the outcome:
-  - **KEEP:** a matching VSC/PV exists and its namespace is still active
-  - **REVIEW:** a matching VSC/PV exists but its namespace is orphaned (delete the VSC/PV too)
-  - **REVIEW (fail-safe):** VSCs/PVs couldn't be loaded at all - can't verify, so don't risk it
-  - **REVIEW/SAFE TO DELETE (external ODF, csi-vol only):** no RBD children and no matching PV reference found, and `CL_POOL` is `ocpv-tenants` - a still-active guest cluster's own PV is invisible to this hub-only k8s check (a Bound PV backed by a currently-stopped VM has no RBD watcher either), so "no hub-side reference" alone isn't proof of no owner here. `_check_fencing_key_guid()` breaks the tie using Ceph-CSI's NetworkFence metadata (`.rbd.csi.ceph.com/{clientaddress,userid}/<volumeHandle>/<nodeName>`), whose node name follows the host's own VM-naming convention and so carries the lab GUID even for external-ODF volumes:
+- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners - a live object can still reference this image with no clone ever made from it. The two image types are verified differently, since `CL_POOL` is always `ocpv-tenants` in practice (guest-cluster-only external ODF):
+  - **csi-snap:** `_check_csi_snap_k8s_ownership()` matches against real `VolumeSnapshotContent` objects on the host. This has the same host-only-visibility blind spot as a guest-cluster PV check would (a guest's VSCs are just as invisible to the host kubeconfig as its PVs) - it stays trustworthy anyway because a genuinely parentless-and-childless csi-snap isn't explained by any real workflow in these labs (they always clone *from* a snap they create), independent of what this check finds:
+    - **KEEP:** a matching VSC exists and its namespace is still active
+    - **REVIEW:** a matching VSC exists but its namespace is orphaned (delete the VSC too)
+    - **REVIEW (fail-safe):** VSCs couldn't be loaded at all - can't verify, so don't risk it
+    - **SAFE TO DELETE:** no matching VSC reference found
+  - **csi-vol:** the host's own `PersistentVolume`s are never backed by `ocpv-tenants` (it's guest-cluster-only, so a host-side PV search is structurally guaranteed to find nothing regardless of real ownership - there is no host-side ownership check for csi-vol). `_check_fencing_key_guid()` decides the outcome instead, using Ceph-CSI's own NetworkFence metadata (`.rbd.csi.ceph.com/{clientaddress,userid}/<volumeHandle>/<nodeName>`), whose node name follows the host's own VM-naming convention and so carries the lab GUID even for external-ODF volumes:
     - fencing metadata found, embedded GUID matches an active namespace → **REVIEW** (lab still exists)
     - fencing metadata found, embedded GUID matches no active namespace → **SAFE TO DELETE** (the whole lab is gone - the guest-internal PVC namespace/name is irrelevant)
     - no fencing metadata at all → **REVIEW** (absence isn't evidence either way)
-
-    csi-snap doesn't get any of this treatment - a genuine parentless-and-childless snap isn't explained by any real workflow in these labs (they always clone from a snap they create), so it's a trustworthy signal even for `ocpv-tenants`. See `AGENTS.md`
-  - **SAFE TO DELETE (other cases):** no RBD children and no matching VSC/PV reference found (csi-snap always; csi-vol outside `ocpv-tenants` always)
 - **ERROR Handling:** Graceful handling of analysis failures
 
 #### **Key Point:**
-Parentless analysis no longer treats "zero RBD children" as sufficient grounds for deletion - it cross-checks real Kubernetes ownership first (`VolumeSnapshotContent.snapshotHandle` for snapshots, `PersistentVolume.spec.csi.volumeHandle` for volumes - both verified to carry the same UUID as the RBD image name), since an image can still be referenced by a live k8s object without ever having been cloned.
+Parentless analysis no longer treats "zero RBD children" as sufficient grounds for deletion. csi-snap is cross-checked against real `VolumeSnapshotContent` objects on the host; csi-vol relies on Ceph-CSI's own fencing metadata instead, since the host has no way to see a guest cluster's own `PersistentVolume` objects.
 
 ### Empty Lab Verification Decision
 
