@@ -13,7 +13,8 @@ Usage:
     export CL_LAB="your-guid"           # bare GUID, or full "{config}-{guid}" prefix, OR
     export CL_VOLUME="some-image"       # a specific image name to inspect directly, OR
     export CL_CLEANUP_LIST="path.txt"   # file of pre-vetted image names (one per line)
-                                         # to remove directly, no chain-walking/classify()
+                                         # to remove directly; re-checks hub VSC/PV + image-meta
+                                         # (snaps) + watchers/children
     export DRY_RUN="false"              # actually delete what's classified/listed safe (default: true).
                                          # Also auto-repairs orphaned clones invisible to rbd ls/trash
                                          # ls when found - see Documentation/odf-descendant-reaper.md
@@ -35,11 +36,15 @@ import re
 import struct
 import subprocess
 from datetime import datetime
-from typing import List, Dict, Optional, Iterator
+from typing import List, Dict, Optional, Iterator, Set, Tuple
 
 
 CLUSTER_NAME_PREFIXES = ('ocp4-cluster', 'openshift-cluster')
 VOLUME_GUID_PATTERN = re.compile(r'(?:' + '|'.join(CLUSTER_NAME_PREFIXES) + r')-([a-z0-9]+)-[a-f0-9-]+')
+# Ceph-CSI handles can embed more than one UUID (snap = volume UUID + snap UUID).
+HANDLE_UUID_RE = re.compile(
+    r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
+)
 
 # Safety valve: how deep a descendant chain can go before we give up trying
 # to fully resolve it and force it into NEEDS_REVIEW instead of guessing.
@@ -949,16 +954,112 @@ class DescendantReaper:
         return 'NEEDS_REVIEW'
 
 
+    def _load_k8s_ownership_indexes(self) -> Tuple[Optional[Set[str]], Optional[Set[str]]]:
+        """Load every UUID embedded in VSC snapshotHandles / PV volumeHandles.
+        Returns (vsc_uuids, pv_uuids); either set is None if that list failed."""
+        try:
+            import urllib3
+            from kubernetes import client, config
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            config.load_kube_config()
+        except Exception as e:
+            print(f"  [x] Could not load kubeconfig for ownership re-check: {e}")
+            return None, None
+
+        vsc_uuids: Optional[Set[str]] = None
+        pv_uuids: Optional[Set[str]] = None
+        try:
+            custom_api = client.CustomObjectsApi()
+            result = custom_api.list_cluster_custom_object(
+                group="snapshot.storage.k8s.io", version="v1", plural="volumesnapshotcontents"
+            )
+            vsc_uuids = set()
+            for vsc in result.get('items', []):
+                status = vsc.get('status') or {}
+                spec = vsc.get('spec') or {}
+                handle = status.get('snapshotHandle') or (spec.get('source') or {}).get('snapshotHandle') or ''
+                vsc_uuids.update(HANDLE_UUID_RE.findall(handle))
+            print(f"  Loaded {len(vsc_uuids)} VolumeSnapshotContent handle UUID(s) for ownership re-check")
+        except Exception as e:
+            print(f"  [x] Could not list VolumeSnapshotContents: {e}")
+            vsc_uuids = None
+
+        try:
+            core_api = client.CoreV1Api()
+            result = core_api.list_persistent_volume()
+            pv_uuids = set()
+            for pv in result.items:
+                csi = (pv.spec.csi if pv.spec and pv.spec.csi else None)
+                handle = (csi.volume_handle if csi else None) or ''
+                pv_uuids.update(HANDLE_UUID_RE.findall(handle))
+            print(f"  Loaded {len(pv_uuids)} PersistentVolume handle UUID(s) for ownership re-check")
+        except Exception as e:
+            print(f"  [x] Could not list PersistentVolumes: {e}")
+            pv_uuids = None
+
+        return vsc_uuids, pv_uuids
+
+    def _k8s_claims_csi_image(self, name: str, vsc_uuids: Optional[Set[str]],
+                              pv_uuids: Optional[Set[str]]) -> Optional[str]:
+        """Skip reason if hub k8s still claims this csi-snap/csi-vol; None if clear.
+        Fail closed when the relevant index could not be loaded."""
+        snap_m = re.search(r'csi-snap-([a-f0-9-]+)', name)
+        if snap_m:
+            if vsc_uuids is None:
+                return "could not verify VolumeSnapshotContent ownership (fail closed)"
+            if snap_m.group(1) in vsc_uuids:
+                return f"still referenced by a VolumeSnapshotContent (uuid {snap_m.group(1)})"
+            return None
+
+        vol_m = re.search(r'csi-vol-([a-f0-9-]+)', name)
+        if vol_m:
+            if pv_uuids is None:
+                return "could not verify PersistentVolume ownership (fail closed)"
+            if vol_m.group(1) in pv_uuids:
+                return f"still referenced by a PersistentVolume (uuid {vol_m.group(1)})"
+            return None
+
+        return None
+
+    @staticmethod
+    def _image_meta_claims_snap(img) -> Optional[str]:
+        """Skip reason if image-meta names a snap NS, or meta could not be read."""
+        try:
+            meta = dict(img.metadata_list())
+        except Exception as e:
+            return f"could not read CSI image-meta (fail closed): {e}"
+        ns = meta.get('csi.storage.k8s.io/volumesnapshot/namespace')
+        if ns:
+            return f"CSI image-meta still names volumesnapshot namespace {ns}"
+        return None
+
     def cleanup_named_images(self, names: List[str], execute: bool) -> bool:
-        """For each name: check watchers + children fresh, skip if either is
-        non-empty or it won't open, else remove its snapshots then itself
-        (or just print what would happen, if not execute). Returns False if
-        any removal actually failed (skips don't count as failures)."""
+        """Re-check watchers/children + hub k8s ownership, then remove.
+        Skips don't count as failures."""
         removed = skipped = failed = 0
+        needs_k8s = any('csi-snap-' in n or 'csi-vol-' in n for n in names)
+        vsc_uuids: Optional[Set[str]] = set()
+        pv_uuids: Optional[Set[str]] = set()
+        if needs_k8s:
+            print("\nRe-checking hub Kubernetes ownership before removing CSI leftovers...")
+            vsc_uuids, pv_uuids = self._load_k8s_ownership_indexes()
+
         for name in names:
             print(f"\n{name}:")
+            claim = self._k8s_claims_csi_image(name, vsc_uuids, pv_uuids)
+            if claim:
+                print(f"  [x] SKIPPED: {claim}")
+                skipped += 1
+                continue
+
             try:
                 with self._open_by_ref(name) as img:
+                    if 'csi-snap-' in name:
+                        meta_claim = self._image_meta_claims_snap(img)
+                        if meta_claim:
+                            print(f"  [x] SKIPPED: {meta_claim}")
+                            skipped += 1
+                            continue
                     watchers = self._get_watchers(img, name)
                     if watchers:
                         print(f"  [x] SKIPPED: now has active watcher(s) {watchers} - state changed since analysis")
@@ -978,6 +1079,7 @@ class DescendantReaper:
             except Exception as e:
                 phantom_id = self._check_phantom_entry(name)
                 if phantom_id:
+                    # Hub VSC/PV already checked above for csi-*; meta needs an open image.
                     if execute:
                         print(f"  Performing {self._phantom_strategy_label()}...")
                         if self._execute_phantom_cleanup(name, phantom_id):
@@ -1026,7 +1128,7 @@ class DescendantReaper:
 
         print("\n" + "=" * 80)
         verb = "removed" if execute else "would be removed"
-        print(f"SUMMARY: {removed} {verb}, {skipped} skipped (state changed/unsafe), {failed} failed")
+        print(f"SUMMARY: {removed} {verb}, {skipped} skipped (state changed/unsafe/k8s-owned), {failed} failed")
         print("=" * 80)
         return failed == 0
 

@@ -421,13 +421,13 @@ class OdfOpenShiftComparator:
         return guid
     
     def _check_csi_snap_k8s_ownership(self, csi_snap_name: str) -> Dict:
-        """Match csi-snap's UUID against VSC snapshotHandles to check real ownership.
+        """Match csi-snap UUID against VSC snapshotHandles.
         Returns {'checked', 'found', 'namespace', 'namespace_active', 'vsc_name'}."""
         result = {'checked': False, 'found': False, 'namespace': None,
                   'namespace_active': None, 'vsc_name': None}
 
         if self.volume_snapshot_contents is None:
-            return result  # couldn't load VSCs at all - stays unchecked, caller should fail safe
+            return result
 
         result['checked'] = True
 
@@ -452,11 +452,116 @@ class OdfOpenShiftComparator:
 
         return result
 
+    def _check_csi_snap_image_meta(self, img) -> Dict:
+        """CSI image-meta volumesnapshot/namespace (e.g. OS golden images).
+        Returns {'checked', 'found', 'namespace', 'namespace_active'}.
+        checked=False means metadata_list failed — not the same as no key."""
+        result = {'checked': False, 'found': False, 'namespace': None,
+                  'namespace_active': None}
+        try:
+            meta = dict(img.metadata_list())
+        except Exception:
+            return result
+        result['checked'] = True
+        ns = meta.get('csi.storage.k8s.io/volumesnapshot/namespace')
+        if not ns:
+            return result
+        result['found'] = True
+        result['namespace'] = ns
+        result['namespace_active'] = ns in self.all_namespace_names
+        return result
+
+    def _check_csi_vol_k8s_ownership(self, csi_vol_name: str) -> Dict:
+        """Match csi-vol UUID against PV volumeHandles (hub-visible PVs only).
+        Returns {'checked', 'found', 'namespace', 'namespace_active', 'pv_name'}."""
+        result = {'checked': False, 'found': False, 'namespace': None,
+                  'namespace_active': None, 'pv_name': None}
+
+        if self.persistent_volumes is None:
+            return result
+
+        result['checked'] = True
+
+        match = re.search(r'csi-vol-([a-f0-9-]+)', csi_vol_name)
+        if not match:
+            return result
+        vol_uuid = match.group(1)
+
+        for pv in self.persistent_volumes:
+            spec = pv.get('spec') or {}
+            csi = spec.get('csi') or {}
+            handle = csi.get('volume_handle') or csi.get('volumeHandle') or ''
+            if vol_uuid not in handle:
+                continue
+            result['found'] = True
+            result['pv_name'] = (pv.get('metadata') or {}).get('name')
+            claim = spec.get('claim_ref') or spec.get('claimRef') or {}
+            namespace = claim.get('namespace')
+            result['namespace'] = namespace
+            if namespace:
+                result['namespace_active'] = namespace in self.all_namespace_names
+            break
+
+        return result
+
+    def _recommend_parentless_csi_snap(self, csi_snap_name: str, img) -> tuple:
+        """Zero-child snap: VSC + image-meta. Returns (recommendation, k8s_check, meta_check)."""
+        k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
+        meta_check = self._check_csi_snap_image_meta(img)
+
+        claimed_active = (
+            (k8s_check.get('found') and k8s_check.get('namespace_active'))
+            or (meta_check.get('found') and meta_check.get('namespace_active'))
+        )
+        claimed_inactive = (
+            (k8s_check.get('found') and not k8s_check.get('namespace_active'))
+            or (meta_check.get('found') and not meta_check.get('namespace_active'))
+        )
+
+        if claimed_active:
+            if k8s_check.get('found') and k8s_check.get('namespace_active'):
+                rec = (
+                    f"KEEP - no RBD children, but still referenced by "
+                    f"VolumeSnapshotContent {k8s_check['vsc_name']} "
+                    f"in active namespace {k8s_check['namespace']}"
+                )
+            else:
+                rec = (
+                    f"KEEP - no RBD children, but CSI image-meta still names "
+                    f"active namespace {meta_check['namespace']}"
+                )
+        elif claimed_inactive:
+            ns = k8s_check.get('namespace') or meta_check.get('namespace') or 'unknown'
+            src = (
+                f"VolumeSnapshotContent {k8s_check.get('vsc_name')}"
+                if k8s_check.get('found') else "CSI image-meta"
+            )
+            rec = (
+                f"REVIEW - no RBD children, referenced by {src} in "
+                f"orphaned/unknown namespace {ns}"
+            )
+        elif not k8s_check['checked']:
+            rec = (
+                'REVIEW - no RBD children, but could not verify '
+                'VolumeSnapshotContent ownership (see errors above)'
+            )
+        elif not meta_check['checked']:
+            rec = (
+                'REVIEW - no RBD children, no VolumeSnapshotContent reference, '
+                'but could not read CSI image-meta'
+            )
+        else:
+            rec = (
+                'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent '
+                'or CSI image-meta reference found'
+            )
+        return rec, k8s_check, meta_check
+
     def _analyze_parentless_csi_snap(self, csi_snap_name: str):
         """Analyze a parentless CSI snapshot to find children and their GUIDs"""
         if csi_snap_name in self.parentless_csi_snaps:
-            return  # Already analyzed
-        
+            return
+
         analysis = {
             'children': [],
             'child_guids': [],
@@ -466,80 +571,69 @@ class OdfOpenShiftComparator:
             'has_active_children': False,
             'recommendation': 'unknown',
             'k8s_check': None,
+            'meta_check': None,
             'rbd_namespace': self._current_rbd_namespace,
         }
-        
+
         try:
             with rbd.Image(self.ioctx, csi_snap_name) as img:
-                # Get all descendants (children)
                 descendants = list(img.list_descendants())
                 analysis['total_children'] = len(descendants)
-                
+
                 for desc in descendants:
                     child_name = desc.get('name', '')
                     if child_name:
                         analysis['children'].append(child_name)
-                        
-                        # Try to extract GUID from child name
                         child_guid = self._extract_guid_from_name(child_name)
                         if child_guid:
                             analysis['child_guids'].append(child_guid)
-                            
-                            # Check if this GUID is active or orphaned
                             if child_guid in self.active_namespace_guids:
                                 analysis['active_child_guids'].append(child_guid)
                                 analysis['has_active_children'] = True
                             elif child_guid in self.odf_guids:
                                 analysis['orphaned_child_guids'].append(child_guid)
-                
-                # Determine recommendation
+
                 if analysis['has_active_children']:
                     analysis['recommendation'] = 'KEEP - has active children'
                 elif analysis['orphaned_child_guids']:
                     analysis['recommendation'] = 'REVIEW - has orphaned children only'
                 elif analysis['total_children'] == 0:
-                    # Zero RBD children doesn't mean zero owners - a VolumeSnapshot
-                    # can still point at this csi-snap with no clone ever having
-                    # been made from it. Verify against real k8s objects.
-                    k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
+                    rec, k8s_check, meta_check = self._recommend_parentless_csi_snap(
+                        csi_snap_name, img
+                    )
+                    analysis['recommendation'] = rec
                     analysis['k8s_check'] = k8s_check
-                    if not k8s_check['checked']:
-                        analysis['recommendation'] = (
-                            'REVIEW - no RBD children, but could not verify '
-                            'VolumeSnapshotContent ownership (see errors above)'
-                        )
-                    elif k8s_check['found'] and k8s_check['namespace_active']:
-                        analysis['recommendation'] = (
-                            f"KEEP - no RBD children, but still referenced by "
-                            f"VolumeSnapshotContent {k8s_check['vsc_name']} "
-                            f"in active namespace {k8s_check['namespace']}"
-                        )
-                    elif k8s_check['found']:
-                        ns_desc = k8s_check['namespace'] or 'unknown namespace'
-                        analysis['recommendation'] = (
-                            f"REVIEW - no RBD children, referenced by VolumeSnapshotContent "
-                            f"{k8s_check['vsc_name']} in orphaned namespace {ns_desc} "
-                            f"(delete the VolumeSnapshotContent too)"
-                        )
-                    else:
-                        analysis['recommendation'] = (
-                            'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent reference found'
-                        )
+                    analysis['meta_check'] = meta_check
                 else:
                     analysis['recommendation'] = 'REVIEW - children have no GUID pattern'
-                
+
         except Exception as e:
             if self.debug:
                 print(f"      Warning: Could not analyze children for {csi_snap_name}: {e}")
             phantom_id = self._check_phantom_entry(csi_snap_name)
             if phantom_id:
-                analysis['recommendation'] = (
-                    f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
-                    f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
-                )
+                # Still refuse SAFE if a live VSC points at this UUID.
+                k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
+                analysis['k8s_check'] = k8s_check
+                if not k8s_check['checked']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but could not verify VolumeSnapshotContent ownership"
+                    )
+                elif k8s_check['found']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but still referenced by VolumeSnapshotContent "
+                        f"{k8s_check['vsc_name']} in namespace {k8s_check['namespace']}"
+                    )
+                else:
+                    analysis['recommendation'] = (
+                        f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
+                        f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
+                    )
             else:
                 analysis['recommendation'] = 'ERROR - could not analyze'
-        
+
         self.parentless_csi_snaps[csi_snap_name] = analysis
 
     def _check_fencing_key_guid(self, img) -> Dict:
@@ -569,7 +663,7 @@ class OdfOpenShiftComparator:
     def _analyze_parentless_csi_vol(self, csi_vol_name: str):
         """Analyze a parentless csi-vol volume to find children and their GUIDs"""
         if csi_vol_name in self.parentless_csi_vols:
-            return  # Already analyzed
+            return
 
         analysis = {
             'children': [],
@@ -579,6 +673,7 @@ class OdfOpenShiftComparator:
             'total_children': 0,
             'has_active_children': False,
             'recommendation': 'unknown',
+            'k8s_check': None,
             'rbd_namespace': self._current_rbd_namespace,
         }
 
@@ -605,23 +700,46 @@ class OdfOpenShiftComparator:
                 elif analysis['orphaned_child_guids']:
                     analysis['recommendation'] = 'REVIEW - has orphaned children only'
                 elif analysis['total_children'] == 0:
-                    fencing = self._check_fencing_key_guid(img)
-                    if fencing['found'] and fencing['guid_active']:
+                    # Hub PV wins when found. Loaded+"not found" is not evidence on
+                    # ocpv-tenants (guest PVs invisible) — fall through to fencing.
+                    # Unloaded PV list (checked=False) stays REVIEW, never SAFE.
+                    k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
+                    analysis['k8s_check'] = k8s_check
+                    if not k8s_check['checked']:
                         analysis['recommendation'] = (
-                            f"REVIEW - no RBD children, fencing metadata's node "
-                            f"'{fencing['node']}' matches active GUID '{fencing['guid']}' "
-                            f"- lab still exists"
+                            'REVIEW - no RBD children, but could not verify '
+                            'PersistentVolume ownership (see errors above)'
                         )
-                    elif fencing['found']:
+                    elif k8s_check['found'] and k8s_check['namespace_active']:
                         analysis['recommendation'] = (
-                            f"SAFE TO DELETE - no RBD children, fencing metadata's node "
-                            f"'{fencing['node']}' matches no active GUID"
+                            f"KEEP - no RBD children, but still referenced by "
+                            f"PersistentVolume {k8s_check['pv_name']} "
+                            f"in active namespace {k8s_check['namespace']}"
+                        )
+                    elif k8s_check['found']:
+                        ns_desc = k8s_check['namespace'] or 'unknown namespace'
+                        analysis['recommendation'] = (
+                            f"REVIEW - no RBD children, referenced by PersistentVolume "
+                            f"{k8s_check['pv_name']} in orphaned namespace {ns_desc}"
                         )
                     else:
-                        analysis['recommendation'] = (
-                            'REVIEW - no RBD children, no fencing metadata to check - '
-                            'cannot verify guest-cluster ownership'
-                        )
+                        fencing = self._check_fencing_key_guid(img)
+                        if fencing['found'] and fencing['guid_active']:
+                            analysis['recommendation'] = (
+                                f"REVIEW - no RBD children, fencing metadata's node "
+                                f"'{fencing['node']}' matches active GUID '{fencing['guid']}' "
+                                f"- lab still exists"
+                            )
+                        elif fencing['found']:
+                            analysis['recommendation'] = (
+                                f"SAFE TO DELETE - no RBD children, fencing metadata's node "
+                                f"'{fencing['node']}' matches no active GUID"
+                            )
+                        else:
+                            analysis['recommendation'] = (
+                                'REVIEW - no RBD children, no fencing metadata to check - '
+                                'cannot verify guest-cluster ownership'
+                            )
                 else:
                     analysis['recommendation'] = 'REVIEW - children have no GUID pattern'
 
@@ -630,10 +748,24 @@ class OdfOpenShiftComparator:
                 print(f"      Warning: Could not analyze children for {csi_vol_name}: {e}")
             phantom_id = self._check_phantom_entry(csi_vol_name)
             if phantom_id:
-                analysis['recommendation'] = (
-                    f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
-                    f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
-                )
+                k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
+                analysis['k8s_check'] = k8s_check
+                if not k8s_check['checked']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but could not verify PersistentVolume ownership"
+                    )
+                elif k8s_check['found']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but still referenced by PersistentVolume {k8s_check['pv_name']} "
+                        f"in namespace {k8s_check['namespace']}"
+                    )
+                else:
+                    analysis['recommendation'] = (
+                        f"SAFE TO DELETE - phantom entry (rbd_id exists, rbd_header.{phantom_id} "
+                        f"missing, no real image data) - self-heals via the reaper's CL_CLEANUP_LIST mode"
+                    )
             else:
                 analysis['recommendation'] = 'ERROR - could not analyze'
 
@@ -1229,8 +1361,8 @@ fi
                   (f" ({total_namespaced} in named RBD namespaces)" if total_namespaced else ""))
             if safe_csi_leftovers_total:
                 print(f"  Plus {safe_csi_leftovers_total} parentless leftover(s): "
-                      f"{safe_snaps} csi-snap (no VolumeSnapshotContent found), "
-                      f"{safe_vols} csi-vol (owning lab's namespace no longer exists)")
+                      f"{safe_snaps} csi-snap (no VSC/image-meta claim), "
+                      f"{safe_vols} csi-vol (fencing GUID gone / no hub PV claim)")
             if self.empty_rbd_namespaces:
                 print(f"  Plus {len(self.empty_rbd_namespaces)} empty RBD namespace(s) to remove")
             print(f"  Run with: ./{output_file}")

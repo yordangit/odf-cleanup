@@ -163,12 +163,13 @@ graph TD
 
 #### `cleanup_named_images()`
 **When:** `CL_CLEANUP_LIST` is set (a file of image names, one per line) instead of `CL_LAB`/`CL_VOLUME`
-**Purpose:** Removes an explicit list of images an external caller (`odf-oc-compare.py`) already verified safe - bypasses `classify()`/chain-walking entirely, since that logic has no Kubernetes ownership awareness
+**Purpose:** Removes an explicit list of images `odf-oc-compare.py` marked SAFE - still re-verifies ownership at execution time
 **Does:**
-- Per image: fresh `_get_watchers()` and `list_descendants()` check (cluster state can change between analysis and execution), then removes it (or prints what it would do, in dry-run)
-- An unopenable image is checked via `_check_phantom_entry()` before being skipped
-- Anything with a watcher, children, or an unresolved open error is skipped (not a failure) - only actual removal errors count as `failed`
-- Returns `False` only if a removal genuinely failed
+- Loads hub VSC + PV handle UUID indexes once (every UUID embedded in each handle — Ceph-CSI snap handles carry volume + snap UUID); fail closed for `csi-snap-*` / `csi-vol-*` if the matching list cannot be loaded
+- Per image: skip if hub k8s still claims the UUID; for `csi-snap-*`, also skip if CSI image-meta still names a `volumesnapshot/namespace`, or if image-meta cannot be read
+- Then fresh `_get_watchers()` / `list_descendants()` checks; remove (or print in dry-run)
+- Unopenable images go through `_check_phantom_entry()` (only after the ownership skip above)
+- Watcher/children/k8s-owned/open errors are skips, not failures; only actual removal errors count as `failed`
 
 ### Namespace Cleanup
 
@@ -279,15 +280,15 @@ Execute mode only ever acts on causes it has fully diagnosed - anything it can't
 ### Direct Removal Mode Decision
 
 #### Decision Mechanisms:
-- `odf-oc-compare.py`'s parentless csi-snap/csi-vol analysis already checks RBD children **and** Kubernetes ownership (`VolumeSnapshotContent`/`PersistentVolume`) - `classify()` here only ever checks watchers, so it's not a substitute
+- `odf-oc-compare.py`'s parentless csi-snap/csi-vol analysis already checks RBD children **and** hub ownership (VSC + CSI image-meta for snaps; PV/fencing for vols) - `classify()` here only ever checks watchers, so it's not a substitute
 - These images have no lab GUID, so `odf-cleanup.py` (GUID-scoped) can't process them either
 
 #### Strategy:
-- Trust the caller's `SAFE TO DELETE` verdict for *which* images to target, but never trust that the cluster hasn't changed since - re-check watchers and children fresh, per image, right before removing it
-- Keep this fully separate from `classify()`/chain-walking rather than trying to make that logic Kubernetes-aware too
+- Trust the caller's `SAFE TO DELETE` verdict for *which* images to target, but re-verify at execution time: hub VSC/PV UUID indexes (fail closed if unloadable), CSI image-meta for snaps (skip if claimed or unreadable), then fresh watchers/children
+- Keep this fully separate from `classify()`/chain-walking rather than folding k8s awareness into that path
 
 #### **Key Point:**
-This mode is deliberately dumb about *why* something is safe (that's `odf-oc-compare.py`'s job) and only responsible for confirming it's *still* safe right now.
+`odf-oc-compare.py` decides *why* something looked safe; this mode confirms it is *still* safe against hub ownership + RBD state before deleting.
 
 ### Orphaned Clone Repair Decision
 

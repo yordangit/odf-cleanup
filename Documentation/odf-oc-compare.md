@@ -116,8 +116,10 @@ graph TD
 - `_extract_guid_from_image()` - Extracts GUID from image name using regex patterns; for `csi-snap-*`/`csi-vol-*` with no cluster-prefix, delegates to the parent-lookup helpers below (a descendant with a resolvable parent GUID is never treated as parentless)
 - `_get_guid_from_csi_snap_parent()` / `_get_guid_from_csi_vol_parent()` - Gets GUID from the image's immediate RBD parent (with caching); triggers the matching `_analyze_parentless_*` call if there's no parent at all
 - `_analyze_parentless_csi_snap()` / `_analyze_parentless_csi_vol()` - Analyzes csi-snaps/csi-vols that have no parent; records the current RBD namespace in the analysis dict
-- `_check_csi_snap_k8s_ownership()` - For a parentless csi-snap with zero RBD children, matches its UUID against loaded `VolumeSnapshotContent` `snapshotHandle`s to check whether it's still referenced (and whether that reference's namespace is active)
-- `_check_csi_vol_k8s_ownership()` - Same idea for a parentless csi-vol, matching its UUID against `PersistentVolume` `spec.csi.volumeHandle`s
+- `_check_csi_snap_k8s_ownership()` - Matches csi-snap UUID against loaded `VolumeSnapshotContent` `snapshotHandle`s
+- `_check_csi_snap_image_meta()` - Reads CSI image-meta `volumesnapshot/namespace` (catches hub OS golden images even if VSC lookup is incomplete); `checked=False` on read failure (fail closed — not treated as “no claim”)
+- `_check_csi_vol_k8s_ownership()` - Matches csi-vol UUID against hub `PersistentVolume` `volumeHandle`s; "not found" is not treated as orphan evidence on `ocpv-tenants` (guest PVs invisible) — fencing still decides then
+- `_recommend_parentless_csi_snap()` - Combines VSC + image-meta into KEEP / REVIEW / SAFE
 - `_extract_guid_from_name()` - Generic GUID extraction utility
 
 ### Phase 3: Analysis
@@ -219,7 +221,7 @@ graph TD
 ### Output Generation
 - **Detailed Reporting:** Comprehensive analysis with actionable recommendations
 - **Automated Scripts:** Generates ready-to-run cleanup scripts, live by default with a confirmation prompt
-- **Safety Features:** `odf-cleanup.py` self-handles watchers/phantoms; manual-review logging for anything it still can't resolve; `odf-descendant-reaper.py`'s `CL_CLEANUP_LIST` mode re-verifies watchers/children fresh before removing any SAFE TO DELETE CSI leftover
+- **Safety Features:** `odf-cleanup.py` self-handles watchers/phantoms; manual-review logging for anything it still can't resolve; `odf-descendant-reaper.py`'s `CL_CLEANUP_LIST` mode re-verifies hub VSC/PV ownership (+ CSI image-meta for snaps) and watchers/children before removing any SAFE TO DELETE CSI leftover
 - **Progress Tracking:** Statistics and status reporting throughout process
 
 ---
@@ -287,11 +289,11 @@ Complexity ordering ensures **progressive risk management** by handling simple, 
 - **Progressive Execution:** Process by priority levels with clear separation
 
 #### **Key Point:**
-Script generation defaults to actually completing the cleanup rather than just previewing it, but never proceeds without an explicit `y/n` confirmation, and never silently drops a GUID it couldn't resolve. `odf-descendant-reaper.py`'s GUID-based chain-walking (`analyze_guid()`) is intentionally kept out of the automated path - it remains a standalone manual diagnostic tool for cases `odf-cleanup.py` genuinely can't resolve on its own. Its separate `CL_CLEANUP_LIST` mode *is* wired into the generated script, but only for the parentless CSI leftovers this tool already verified via Kubernetes ownership - `odf-cleanup.py` is GUID-scoped and can't reach GUID-less images anyway.
+Script generation defaults to actually completing the cleanup rather than just previewing it, but never proceeds without an explicit `y/n` confirmation, and never silently drops a GUID it couldn't resolve. `odf-descendant-reaper.py`'s GUID-based chain-walking (`analyze_guid()`) is intentionally kept out of the automated path - it remains a standalone manual diagnostic tool for cases `odf-cleanup.py` genuinely can't resolve on its own. Its separate `CL_CLEANUP_LIST` mode *is* wired into the generated script, but only for the parentless CSI leftovers this tool already marked SAFE - the reaper still re-verifies hub VSC/PV (+ image-meta for snaps) and watchers/children before deleting. `odf-cleanup.py` is GUID-scoped and can't reach GUID-less images anyway.
 
 ### Parentless CSI Snapshot/Volume Analysis Decision
 
-`csi-snap-*` and `csi-vol-*` are both handled the same way - only the Kubernetes object checked differs (`VolumeSnapshotContent` vs `PersistentVolume`). A descendant found via a resolvable RBD parent is never treated as parentless in the first place; this analysis only runs when the immediate parent lookup finds nothing.
+`csi-snap-*` uses VSC + CSI image-meta; `csi-vol-*` uses hub PV when present, otherwise fencing metadata. A descendant found via a resolvable RBD parent is never treated as parentless; this analysis only runs when the immediate parent lookup finds no GUID.
 
 #### Decision Mechanisms:
 - **Child Discovery:** Use RBD `list_descendants()` to find children
@@ -304,20 +306,19 @@ Script generation defaults to actually completing the cleanup rather than just p
 - **Child-Based Classification:** Determine safety based on child image activity first
 - **KEEP Recommendation:** If any children belong to active namespaces
 - **REVIEW Recommendation:** If children exist but are orphaned
-- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners - a live object can still reference this image with no clone ever made from it. The two image types are verified differently, since `CL_POOL` is always `ocpv-tenants` in practice (guest-cluster-only external ODF):
-  - **csi-snap:** `_check_csi_snap_k8s_ownership()` matches against real `VolumeSnapshotContent` objects on the host. This has the same host-only-visibility blind spot as a guest-cluster PV check would (a guest's VSCs are just as invisible to the host kubeconfig as its PVs) - it stays trustworthy anyway because a genuinely parentless-and-childless csi-snap isn't explained by any real workflow in these labs (they always clone *from* a snap they create), independent of what this check finds:
-    - **KEEP:** a matching VSC exists and its namespace is still active
-    - **REVIEW:** a matching VSC exists but its namespace is orphaned (delete the VSC too)
-    - **REVIEW (fail-safe):** VSCs couldn't be loaded at all - can't verify, so don't risk it
-    - **SAFE TO DELETE:** no matching VSC reference found
-  - **csi-vol:** the host's own `PersistentVolume`s are never backed by `ocpv-tenants` (it's guest-cluster-only, so a host-side PV search is structurally guaranteed to find nothing regardless of real ownership - there is no host-side ownership check for csi-vol). `_check_fencing_key_guid()` decides the outcome instead, using Ceph-CSI's own NetworkFence metadata (`.rbd.csi.ceph.com/{clientaddress,userid}/<volumeHandle>/<nodeName>`), whose node name follows the host's own VM-naming convention and so carries the lab GUID even for external-ODF volumes:
-    - fencing metadata found, embedded GUID matches an active namespace → **REVIEW** (lab still exists)
-    - fencing metadata found, embedded GUID matches no active namespace → **SAFE TO DELETE** (the whole lab is gone - the guest-internal PVC namespace/name is irrelevant)
-    - no fencing metadata at all → **REVIEW** (absence isn't evidence either way)
-- **ERROR Handling:** if opening the image itself fails (not just the ownership check), `_check_phantom_entry()` checks for a known corruption pattern - `rbd_id.<name>` exists but `rbd_header.<id>` is missing, i.e. no real image data behind it. A confirmed phantom is **SAFE TO DELETE** (nothing to weigh ownership of); anything else stays **ERROR - could not analyze**. `odf-descendant-reaper.py`'s `CL_CLEANUP_LIST` mode already self-heals phantom entries, so this is enough to get them auto-cleaned instead of silently falling out of the generated script.
+- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners. `CL_POOL` is usually `ocpv-tenants` (guest external ODF); hub OS golden images live on `ocs-storagecluster-cephblockpool` when that pool is scanned:
+  - **csi-snap:** `_recommend_parentless_csi_snap()` combines host VSC handles with CSI image-meta `volumesnapshot/namespace` (e.g. `openshift-virtualization-os-images`):
+    - **KEEP:** VSC or image-meta claims an active namespace
+    - **REVIEW:** claim exists but namespace is gone/unknown; VSC list could not be loaded; or image-meta could not be read
+    - **SAFE TO DELETE:** VSC list loaded, image-meta read succeeded, and neither VSC nor image-meta claims the snap
+  - **csi-vol:** hub PV list unloadable → **REVIEW**. Hub PV match → **KEEP** / **REVIEW** when found. Loaded+"not found" is ignored on `ocpv-tenants` (guest PVs invisible); `_check_fencing_key_guid()` then decides:
+    - fencing found, GUID active → **REVIEW**
+    - fencing found, GUID gone → **SAFE TO DELETE**
+    - no fencing → **REVIEW**
+- **ERROR / phantom:** confirmed phantom is **SAFE TO DELETE** only if the matching hub list loaded and does not claim the UUID; unloadable list or a live claim → **REVIEW**. Reaper `CL_CLEANUP_LIST` self-heals confirmed phantoms.
 
 #### **Key Point:**
-Parentless analysis no longer treats "zero RBD children" as sufficient grounds for deletion. csi-snap is cross-checked against real `VolumeSnapshotContent` objects on the host; csi-vol relies on Ceph-CSI's own fencing metadata instead, since the host has no way to see a guest cluster's own `PersistentVolume` objects.
+Parentless analysis never treats "zero RBD children" alone as deletable. csi-snap uses VSC + image-meta; csi-vol uses hub PV when present, otherwise fencing metadata for guest-cluster ownership.
 
 ### Empty Lab Verification Decision
 
