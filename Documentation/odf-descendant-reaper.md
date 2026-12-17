@@ -165,10 +165,10 @@ graph TD
 **When:** `CL_CLEANUP_LIST` is set (a file of image names, one per line) instead of `CL_LAB`/`CL_VOLUME`
 **Purpose:** Removes an explicit list of images `odf-oc-compare.py` marked SAFE - still re-verifies ownership at execution time
 **Does:**
-- Loads hub VSC + PV handle UUID indexes once (every UUID embedded in each handle — Ceph-CSI snap handles carry volume + snap UUID); fail closed for `csi-snap-*` / `csi-vol-*` if the matching list cannot be loaded
-- Per image: skip if hub k8s still claims the UUID; for `csi-snap-*`, also skip if CSI image-meta still names a `volumesnapshot/namespace`, or if image-meta cannot be read
-- Then fresh `_get_watchers()` / `list_descendants()` checks; remove (or print in dry-run)
-- Unopenable images go through `_check_phantom_entry()` (only after the ownership skip above)
+- Always: fresh `_get_watchers()` / `list_descendants()`; then remove (or print in dry-run)
+- When `CL_SAFE=true`: also load hub VSC/PV UUID indexes (every UUID in each handle; fail closed if unloadable); skip if hub still claims the UUID; for `csi-snap-*`, skip if image-meta names a NS or meta cannot be read
+- When `CL_SAFE=false` (default): skip hub ownership/image-meta re-check (aggressive drain)
+- Unopenable images go through `_check_phantom_entry()` (after ownership skip when gated)
 - Watcher/children/k8s-owned/open errors are skips, not failures; only actual removal errors count as `failed`
 
 ### Namespace Cleanup
@@ -228,6 +228,7 @@ python3 utils/odf-descendant-reaper.py
 
 **Optional:**
 - `MAX_CHAIN_DEPTH` - depth cap before forcing `NEEDS_REVIEW` (default: 10)
+- `CL_SAFE` - `true`: `CL_CLEANUP_LIST` also re-checks hub VSC/PV + snap image-meta; `false` (default): aggressive — only watchers/children
 - `CL_RBD_NAMESPACE` - RBD namespace within the pool (Ceph multi-tenancy, distinct from k8s namespaces) some provisioners isolate a lab's images into (default: pool's default namespace). `odf-cleanup.py` supports this too now for GUID cleanup - the generated script uses it there, and reserves this tool for removing the namespace itself once empty, for `CL_CLEANUP_LIST` (parentless CSI leftovers have no GUID), and as the manual fallback when `odf-cleanup.py` fails. Can also be set **alone** (no `CL_LAB`/`CL_VOLUME`/`CL_CLEANUP_LIST`) to just remove an already-empty named namespace
 - `DEBUG` - verbose diagnostics, e.g. filtered-watcher details
 
@@ -280,15 +281,17 @@ Execute mode only ever acts on causes it has fully diagnosed - anything it can't
 ### Direct Removal Mode Decision
 
 #### Decision Mechanisms:
-- `odf-oc-compare.py`'s parentless csi-snap/csi-vol analysis already checks RBD children **and** hub ownership (VSC + CSI image-meta for snaps; PV/fencing for vols) - `classify()` here only ever checks watchers, so it's not a substitute
+- `odf-oc-compare.py` marks parentless CSI leftovers SAFE under `CL_SAFE` rules; this mode only removes the listed names
 - These images have no lab GUID, so `odf-cleanup.py` (GUID-scoped) can't process them either
 
 #### Strategy:
-- Trust the caller's `SAFE TO DELETE` verdict for *which* images to target, but re-verify at execution time: hub VSC/PV UUID indexes (fail closed if unloadable), CSI image-meta for snaps (skip if claimed or unreadable), then fresh watchers/children
-- Keep this fully separate from `classify()`/chain-walking rather than folding k8s awareness into that path
+- Trust the caller's list for *which* images to target
+- Always re-check watchers/children fresh before delete
+- With `CL_SAFE=true`, also re-verify hub VSC/PV + snap image-meta (fail closed if unloadable/unreadable); with `CL_SAFE=false` (default), skip those gates for drain cleanup
+- Keep this fully separate from `classify()`/chain-walking
 
 #### **Key Point:**
-`odf-oc-compare.py` decides *why* something looked safe; this mode confirms it is *still* safe against hub ownership + RBD state before deleting.
+`odf-oc-compare.py` decides the list; this mode confirms RBD freshness (and hub ownership when `CL_SAFE=true`) before deleting.
 
 ### Orphaned Clone Repair Decision
 

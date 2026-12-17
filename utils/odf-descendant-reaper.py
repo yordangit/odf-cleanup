@@ -13,8 +13,10 @@ Usage:
     export CL_LAB="your-guid"           # bare GUID, or full "{config}-{guid}" prefix, OR
     export CL_VOLUME="some-image"       # a specific image name to inspect directly, OR
     export CL_CLEANUP_LIST="path.txt"   # file of pre-vetted image names (one per line)
-                                         # to remove directly; re-checks hub VSC/PV + image-meta
-                                         # (snaps) + watchers/children
+                                         # to remove directly; with CL_SAFE=true also re-checks
+                                         # hub VSC/PV + image-meta (snaps); always watchers/children
+    export CL_SAFE="false"              # true: ownership/image-meta gates on CL_CLEANUP_LIST;
+                                         # false (default): aggressive — only watchers/children
     export DRY_RUN="false"              # actually delete what's classified/listed safe (default: true).
                                          # Also auto-repairs orphaned clones invisible to rbd ls/trash
                                          # ls when found - see Documentation/odf-descendant-reaper.md
@@ -51,6 +53,11 @@ HANDLE_UUID_RE = re.compile(
 MAX_CHAIN_DEPTH = int(os.environ.get('MAX_CHAIN_DEPTH', '10'))
 
 
+def _cl_safe_enabled() -> bool:
+    """CL_SAFE=true enables ownership/image-meta gates; default false = aggressive."""
+    return os.environ.get('CL_SAFE', 'false').lower() in ('true', '1', 'yes')
+
+
 class ChainNode:
     """One image in a descendant chain rooted at an orphaned volume."""
 
@@ -84,6 +91,7 @@ class DescendantReaper:
 
     def __init__(self, debug: bool = False):
         self.debug = debug
+        self.safe_mode = _cl_safe_enabled()
         self._phantom_pattern = None  # set by _check_phantom_entry(): 'phantom' or 'missing_rbdid'
         self.ioctx = None
         self.pool_name = None
@@ -1034,27 +1042,29 @@ class DescendantReaper:
         return None
 
     def cleanup_named_images(self, names: List[str], execute: bool) -> bool:
-        """Re-check watchers/children + hub k8s ownership, then remove.
+        """Re-check watchers/children; with CL_SAFE also hub ownership/meta.
         Skips don't count as failures."""
         removed = skipped = failed = 0
-        needs_k8s = any('csi-snap-' in n or 'csi-vol-' in n for n in names)
         vsc_uuids: Optional[Set[str]] = set()
         pv_uuids: Optional[Set[str]] = set()
-        if needs_k8s:
-            print("\nRe-checking hub Kubernetes ownership before removing CSI leftovers...")
+        if self.safe_mode and any('csi-snap-' in n or 'csi-vol-' in n for n in names):
+            print("\nCL_SAFE=true: re-checking hub Kubernetes ownership before removing CSI leftovers...")
             vsc_uuids, pv_uuids = self._load_k8s_ownership_indexes()
+        elif not self.safe_mode:
+            print("\nCL_SAFE=false: skipping hub ownership/image-meta re-check (aggressive)")
 
         for name in names:
             print(f"\n{name}:")
-            claim = self._k8s_claims_csi_image(name, vsc_uuids, pv_uuids)
-            if claim:
-                print(f"  [x] SKIPPED: {claim}")
-                skipped += 1
-                continue
+            if self.safe_mode:
+                claim = self._k8s_claims_csi_image(name, vsc_uuids, pv_uuids)
+                if claim:
+                    print(f"  [x] SKIPPED: {claim}")
+                    skipped += 1
+                    continue
 
             try:
                 with self._open_by_ref(name) as img:
-                    if 'csi-snap-' in name:
+                    if self.safe_mode and 'csi-snap-' in name:
                         meta_claim = self._image_meta_claims_snap(img)
                         if meta_claim:
                             print(f"  [x] SKIPPED: {meta_claim}")
@@ -1192,6 +1202,8 @@ def main():
         print("  MAX_CHAIN_DEPTH=N  - depth cap before forcing NEEDS_REVIEW (default: 10)")
         print("  DRY_RUN=[true/false]  - false actually deletes SAFE_TO_REMOVE chains + phantom entries,")
         print("    and auto-repairs orphaned clones invisible to rbd ls/trash ls (default: true)")
+        print("  CL_SAFE=[true/false] - true: CL_CLEANUP_LIST also re-checks hub VSC/PV + image-meta;")
+        print("                         false (default): aggressive — only watchers/children")
         print("  CL_RBD_NAMESPACE   - RBD namespace within the pool (Ceph multi-tenancy, distinct")
         print("    from k8s namespaces) some provisioners isolate a lab's images into (default: pool's default namespace)")
         print("  DEBUG=[true/false]")
@@ -1208,6 +1220,7 @@ def main():
         return 1
 
     debug = os.environ.get('DEBUG', 'false').lower() in ['true', '1', 'yes']
+    safe_mode = _cl_safe_enabled()
 
     if cleanup_list_file:
         target_desc = f"image list from {cleanup_list_file}"
@@ -1223,6 +1236,7 @@ def main():
     print(f"  Target: {target_desc}")
     print(f"  Max chain depth: {MAX_CHAIN_DEPTH}")
     print(f"  Dry Run: {'YES' if dry_run else 'NO'}")
+    print(f"  CL_SAFE: {'YES (gated)' if safe_mode else 'NO (aggressive)'}")
     print(f"  Debug: {'YES' if debug else 'NO'}")
     print("")
 

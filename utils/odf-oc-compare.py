@@ -47,11 +47,17 @@ NAMESPACE_GUID_PATTERN = re.compile(r'sandbox-([a-z0-9]+)-')
 FENCING_KEY_MARKERS = ('/clientaddress/', '/userid/')
 
 
+def _cl_safe_enabled() -> bool:
+    """CL_SAFE=true enables ownership/image-meta gates; default false = aggressive."""
+    return os.environ.get('CL_SAFE', 'false').lower() in ('true', '1', 'yes')
+
+
 class OdfOpenShiftComparator:
     """Main class for comparing ODF volumes with OpenShift namespaces"""
     
     def __init__(self, debug: bool = False):
         self.debug = debug
+        self.safe_mode = _cl_safe_enabled()
         self.ioctx = None
         self.pool_name = None
         self.cluster = None
@@ -505,55 +511,74 @@ class OdfOpenShiftComparator:
         return result
 
     def _recommend_parentless_csi_snap(self, csi_snap_name: str, img) -> tuple:
-        """Zero-child snap: VSC + image-meta. Returns (recommendation, k8s_check, meta_check)."""
+        """Zero-child snap: VSC (+ image-meta when CL_SAFE). Returns (rec, k8s, meta)."""
         k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
         meta_check = self._check_csi_snap_image_meta(img)
 
-        claimed_active = (
-            (k8s_check.get('found') and k8s_check.get('namespace_active'))
-            or (meta_check.get('found') and meta_check.get('namespace_active'))
-        )
-        claimed_inactive = (
-            (k8s_check.get('found') and not k8s_check.get('namespace_active'))
-            or (meta_check.get('found') and not meta_check.get('namespace_active'))
-        )
+        # Always KEEP when hub still has an active claim (VSC or meta).
+        if k8s_check.get('found') and k8s_check.get('namespace_active'):
+            rec = (
+                f"KEEP - no RBD children, but still referenced by "
+                f"VolumeSnapshotContent {k8s_check['vsc_name']} "
+                f"in active namespace {k8s_check['namespace']}"
+            )
+            return rec, k8s_check, meta_check
+        if meta_check.get('found') and meta_check.get('namespace_active'):
+            rec = (
+                f"KEEP - no RBD children, but CSI image-meta still names "
+                f"active namespace {meta_check['namespace']}"
+            )
+            return rec, k8s_check, meta_check
 
-        if claimed_active:
-            if k8s_check.get('found') and k8s_check.get('namespace_active'):
+        if self.safe_mode:
+            claimed_inactive = (
+                (k8s_check.get('found') and not k8s_check.get('namespace_active'))
+                or (meta_check.get('found') and not meta_check.get('namespace_active'))
+            )
+            if claimed_inactive:
+                ns = k8s_check.get('namespace') or meta_check.get('namespace') or 'unknown'
+                src = (
+                    f"VolumeSnapshotContent {k8s_check.get('vsc_name')}"
+                    if k8s_check.get('found') else "CSI image-meta"
+                )
                 rec = (
-                    f"KEEP - no RBD children, but still referenced by "
-                    f"VolumeSnapshotContent {k8s_check['vsc_name']} "
-                    f"in active namespace {k8s_check['namespace']}"
+                    f"REVIEW - no RBD children, referenced by {src} in "
+                    f"orphaned/unknown namespace {ns}"
+                )
+            elif not k8s_check['checked']:
+                rec = (
+                    'REVIEW - no RBD children, but could not verify '
+                    'VolumeSnapshotContent ownership (see errors above)'
+                )
+            elif not meta_check['checked']:
+                rec = (
+                    'REVIEW - no RBD children, no VolumeSnapshotContent reference, '
+                    'but could not read CSI image-meta'
                 )
             else:
                 rec = (
-                    f"KEEP - no RBD children, but CSI image-meta still names "
-                    f"active namespace {meta_check['namespace']}"
+                    'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent '
+                    'or CSI image-meta reference found'
                 )
-        elif claimed_inactive:
-            ns = k8s_check.get('namespace') or meta_check.get('namespace') or 'unknown'
-            src = (
-                f"VolumeSnapshotContent {k8s_check.get('vsc_name')}"
-                if k8s_check.get('found') else "CSI image-meta"
-            )
+            return rec, k8s_check, meta_check
+
+        # Aggressive (default): hub VSC inactive → REVIEW; otherwise SAFE
+        # (guest image-meta / unread meta do not block — nested labs are gone).
+        if k8s_check.get('found'):
+            ns = k8s_check.get('namespace') or 'unknown'
             rec = (
-                f"REVIEW - no RBD children, referenced by {src} in "
-                f"orphaned/unknown namespace {ns}"
+                f"REVIEW - no RBD children, referenced by VolumeSnapshotContent "
+                f"{k8s_check.get('vsc_name')} in orphaned/unknown namespace {ns}"
             )
         elif not k8s_check['checked']:
             rec = (
                 'REVIEW - no RBD children, but could not verify '
                 'VolumeSnapshotContent ownership (see errors above)'
             )
-        elif not meta_check['checked']:
-            rec = (
-                'REVIEW - no RBD children, no VolumeSnapshotContent reference, '
-                'but could not read CSI image-meta'
-            )
         else:
             rec = (
                 'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent '
-                'or CSI image-meta reference found'
+                'reference found (CL_SAFE=false)'
             )
         return rec, k8s_check, meta_check
 
@@ -612,19 +637,18 @@ class OdfOpenShiftComparator:
                 print(f"      Warning: Could not analyze children for {csi_snap_name}: {e}")
             phantom_id = self._check_phantom_entry(csi_snap_name)
             if phantom_id:
-                # Still refuse SAFE if a live VSC points at this UUID.
                 k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
                 analysis['k8s_check'] = k8s_check
-                if not k8s_check['checked']:
-                    analysis['recommendation'] = (
-                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
-                        f"but could not verify VolumeSnapshotContent ownership"
-                    )
-                elif k8s_check['found']:
+                if k8s_check['found']:
                     analysis['recommendation'] = (
                         f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
                         f"but still referenced by VolumeSnapshotContent "
                         f"{k8s_check['vsc_name']} in namespace {k8s_check['namespace']}"
+                    )
+                elif self.safe_mode and not k8s_check['checked']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but could not verify VolumeSnapshotContent ownership"
                     )
                 else:
                     analysis['recommendation'] = (
@@ -700,23 +724,23 @@ class OdfOpenShiftComparator:
                 elif analysis['orphaned_child_guids']:
                     analysis['recommendation'] = 'REVIEW - has orphaned children only'
                 elif analysis['total_children'] == 0:
-                    # Hub PV wins when found. Loaded+"not found" is not evidence on
-                    # ocpv-tenants (guest PVs invisible) — fall through to fencing.
-                    # Unloaded PV list (checked=False) stays REVIEW, never SAFE.
+                    # Hub PV wins when found. Loaded+"not found" → fencing.
+                    # CL_SAFE=true: unloaded PV list or no fencing → REVIEW.
+                    # CL_SAFE=false: no fencing → SAFE (drain / nested labs gone).
                     k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
                     analysis['k8s_check'] = k8s_check
-                    if not k8s_check['checked']:
+                    if self.safe_mode and not k8s_check['checked']:
                         analysis['recommendation'] = (
                             'REVIEW - no RBD children, but could not verify '
                             'PersistentVolume ownership (see errors above)'
                         )
-                    elif k8s_check['found'] and k8s_check['namespace_active']:
+                    elif k8s_check['checked'] and k8s_check['found'] and k8s_check['namespace_active']:
                         analysis['recommendation'] = (
                             f"KEEP - no RBD children, but still referenced by "
                             f"PersistentVolume {k8s_check['pv_name']} "
                             f"in active namespace {k8s_check['namespace']}"
                         )
-                    elif k8s_check['found']:
+                    elif k8s_check['checked'] and k8s_check['found']:
                         ns_desc = k8s_check['namespace'] or 'unknown namespace'
                         analysis['recommendation'] = (
                             f"REVIEW - no RBD children, referenced by PersistentVolume "
@@ -735,10 +759,15 @@ class OdfOpenShiftComparator:
                                 f"SAFE TO DELETE - no RBD children, fencing metadata's node "
                                 f"'{fencing['node']}' matches no active GUID"
                             )
-                        else:
+                        elif self.safe_mode:
                             analysis['recommendation'] = (
                                 'REVIEW - no RBD children, no fencing metadata to check - '
                                 'cannot verify guest-cluster ownership'
+                            )
+                        else:
+                            analysis['recommendation'] = (
+                                'SAFE TO DELETE - no RBD children, no hub PV claim, '
+                                'no fencing metadata (CL_SAFE=false)'
                             )
                 else:
                     analysis['recommendation'] = 'REVIEW - children have no GUID pattern'
@@ -750,16 +779,16 @@ class OdfOpenShiftComparator:
             if phantom_id:
                 k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
                 analysis['k8s_check'] = k8s_check
-                if not k8s_check['checked']:
-                    analysis['recommendation'] = (
-                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
-                        f"but could not verify PersistentVolume ownership"
-                    )
-                elif k8s_check['found']:
+                if k8s_check['checked'] and k8s_check['found']:
                     analysis['recommendation'] = (
                         f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
                         f"but still referenced by PersistentVolume {k8s_check['pv_name']} "
                         f"in namespace {k8s_check['namespace']}"
+                    )
+                elif self.safe_mode and not k8s_check['checked']:
+                    analysis['recommendation'] = (
+                        f"REVIEW - phantom entry (rbd_header missing id={phantom_id}), "
+                        f"but could not verify PersistentVolume ownership"
                     )
                 else:
                     analysis['recommendation'] = (
@@ -1208,6 +1237,7 @@ echo ""
 export CL_POOL="{self.pool_name}"
 export CL_CONF="{os.environ.get('CL_CONF', '/path/to/ceph.conf')}"
 export CL_KEYRING="{os.environ.get('CL_KEYRING', '/path/to/keyring')}"
+export CL_SAFE="{'true' if self.safe_mode else 'false'}"  # true: ownership/image-meta gates; false: aggressive drain
 export DRY_RUN="false"  # Change to "true" to preview without deleting
 export DEBUG="true"
 
@@ -1432,18 +1462,22 @@ def main():
         for env in required_envs:
             print(f"  {env}")
         print("\nOptional environment variables:")
-        print("  DEBUG=[true/false]       - Enable debug output (default: false)")
+        print("  DEBUG=[true/false]   - Enable debug output (default: false)")
+        print("  CL_SAFE=[true/false] - true: CSI leftover ownership/image-meta gates;")
+        print("                         false: aggressive (default) — drain-friendly SAFE")
         print("\nRequired Python packages:")
         print("  pip install kubernetes")
         return 1
     
     # Check debug mode
     debug = os.environ.get('DEBUG', 'false').lower() in ['true', '1', 'yes']
+    safe_mode = _cl_safe_enabled()
     
     # Show current configuration
     print(f"Configuration:")
     print(f"  Pool: {os.environ['CL_POOL']}")
     print(f"  Debug: {'YES' if debug else 'NO'}")
+    print(f"  CL_SAFE: {'YES (gated)' if safe_mode else 'NO (aggressive)'}")
     print("")
     
     comparator = OdfOpenShiftComparator(debug=debug)
