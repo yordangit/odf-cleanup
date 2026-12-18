@@ -25,7 +25,7 @@ import re
 import struct
 import urllib3
 from typing import List, Dict, Set, Optional
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from kubernetes import client, config
 
 # Suppress SSL warnings for kubernetes API calls
@@ -45,11 +45,20 @@ NAMESPACE_GUID_PATTERN = re.compile(r'sandbox-([a-z0-9]+)-')
 # (e.g. worker-cluster-{guid}-N), so it carries the lab GUID even for external
 # ODF volumes with no GUID in their own name (confirmed live, see AGENTS.md).
 FENCING_KEY_MARKERS = ('/clientaddress/', '/userid/')
+# create_timestamp can run ~5h ahead of real time on Ceph 18.2.8 — require
+# birth before (oldest sandbox creation - this buffer) before age→SAFE.
+CSI_AGE_SKEW = timedelta(hours=6)
 
 
 def _cl_safe_enabled() -> bool:
     """CL_SAFE=true enables ownership/image-meta gates; default false = aggressive."""
     return os.environ.get('CL_SAFE', 'false').lower() in ('true', '1', 'yes')
+
+
+def _as_naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 class OdfOpenShiftComparator:
@@ -66,6 +75,8 @@ class OdfOpenShiftComparator:
         self.active_namespace_guids: Set[str] = set()
         self.all_namespace_names: Set[str] = set()
         self.guid_to_namespaces: Dict[str, List[str]] = {}
+        # Oldest sandbox-{guid}-* creation time (naive UTC); age→SAFE floor.
+        self.oldest_sandbox_created: Optional[datetime] = None
         self.odf_guids: Set[str] = set()
         self.orphaned_guids: Set[str] = set()
 
@@ -185,6 +196,7 @@ class OdfOpenShiftComparator:
             
             self.stats['namespaces_found'] = len(namespaces.items)
             self.all_namespace_names = {ns.metadata.name for ns in namespaces.items}
+            self.oldest_sandbox_created = None
             
             for namespace in namespaces.items:
                 namespace_name = namespace.metadata.name
@@ -193,11 +205,23 @@ class OdfOpenShiftComparator:
                     guid = match.group(1)
                     self.active_namespace_guids.add(guid)
                     self.guid_to_namespaces.setdefault(guid, []).append(namespace_name)
+                    cts = namespace.metadata.creation_timestamp
+                    if cts is not None:
+                        created = _as_naive_utc(cts)
+                        if (self.oldest_sandbox_created is None
+                                or created < self.oldest_sandbox_created):
+                            self.oldest_sandbox_created = created
                     if self.debug:
                         print(f"    Found GUID: {guid} (from namespace: {namespace_name})")
             
             self.stats['active_guids'] = len(self.active_namespace_guids)
             print(f"  Found {self.stats['active_guids']} active lab GUIDs from {self.stats['namespaces_found']} namespaces")
+            if self.oldest_sandbox_created:
+                cutoff = self.oldest_sandbox_created - CSI_AGE_SKEW
+                print(f"  Oldest sandbox lab created: {self.oldest_sandbox_created} "
+                      f"(age→SAFE cutoff: before {cutoff})")
+            else:
+                print("  No sandbox labs found - age→SAFE heuristic disabled")
             
             return True
             
@@ -510,6 +534,48 @@ class OdfOpenShiftComparator:
 
         return result
 
+    def _image_birth_ts(self, img) -> Optional[datetime]:
+        """Best-effort image birth time (naive). Prefer create_timestamp."""
+        for method in ('create_timestamp', 'access_timestamp'):
+            try:
+                fn = getattr(img, method, None)
+                if not callable(fn):
+                    continue
+                value = fn()
+                if isinstance(value, datetime):
+                    return _as_naive_utc(value)
+                if isinstance(value, (int, float)):
+                    return datetime.fromtimestamp(value)
+            except Exception:
+                continue
+        return None
+
+    def _age_safe_reason(self, img) -> Optional[str]:
+        """SAFE text if birth is before oldest sandbox creation minus 6h skew."""
+        if not self.oldest_sandbox_created:
+            return None
+        birth = self._image_birth_ts(img)
+        if not birth:
+            return None
+        cutoff = self.oldest_sandbox_created - CSI_AGE_SKEW
+        if birth >= cutoff:
+            return None
+        return (
+            f"SAFE TO DELETE - image birth {birth} is before oldest active "
+            f"sandbox lab ({self.oldest_sandbox_created}) minus 6h skew "
+            f"(cutoff {cutoff})"
+        )
+
+    def _maybe_age_promote(self, rec: str, img, k8s_check: Optional[Dict] = None) -> str:
+        """Promote REVIEW→SAFE when clearly older than all active sandbox labs.
+        Never overrides KEEP, or a live hub VSC/PV claim, or active fencing."""
+        if not rec.startswith('REVIEW'):
+            return rec
+        if k8s_check and k8s_check.get('found'):
+            return rec  # hub object still points here — don't age-delete
+        age = self._age_safe_reason(img)
+        return age if age else rec
+
     def _recommend_parentless_csi_snap(self, csi_snap_name: str, img) -> tuple:
         """Zero-child snap: VSC (+ image-meta when CL_SAFE). Returns (rec, k8s, meta)."""
         k8s_check = self._check_csi_snap_k8s_ownership(csi_snap_name)
@@ -560,6 +626,10 @@ class OdfOpenShiftComparator:
                     'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent '
                     'or CSI image-meta reference found'
                 )
+            # Guest meta / uncertain REVIEW can still age→SAFE; live hub VSC cannot.
+            rec = self._maybe_age_promote(
+                rec, img, k8s_check if k8s_check.get('found') else None
+            )
             return rec, k8s_check, meta_check
 
         # Aggressive (default): hub VSC inactive → REVIEW; otherwise SAFE
@@ -570,11 +640,13 @@ class OdfOpenShiftComparator:
                 f"REVIEW - no RBD children, referenced by VolumeSnapshotContent "
                 f"{k8s_check.get('vsc_name')} in orphaned/unknown namespace {ns}"
             )
+            # Hub VSC still exists — do not age-promote.
         elif not k8s_check['checked']:
             rec = (
                 'REVIEW - no RBD children, but could not verify '
                 'VolumeSnapshotContent ownership (see errors above)'
             )
+            rec = self._maybe_age_promote(rec, img)
         else:
             rec = (
                 'SAFE TO DELETE - no RBD children, no VolumeSnapshotContent '
@@ -724,16 +796,16 @@ class OdfOpenShiftComparator:
                 elif analysis['orphaned_child_guids']:
                     analysis['recommendation'] = 'REVIEW - has orphaned children only'
                 elif analysis['total_children'] == 0:
-                    # Hub PV wins when found. Loaded+"not found" → fencing.
-                    # CL_SAFE=true: unloaded PV list or no fencing → REVIEW.
-                    # CL_SAFE=false: no fencing → SAFE (drain / nested labs gone).
+                    # Vols always careful: SAFE only via dead fencing GUID or age→SAFE.
+                    # No fencing alone stays REVIEW (removing a live nested disk bricks it).
                     k8s_check = self._check_csi_vol_k8s_ownership(csi_vol_name)
                     analysis['k8s_check'] = k8s_check
                     if self.safe_mode and not k8s_check['checked']:
-                        analysis['recommendation'] = (
+                        rec = (
                             'REVIEW - no RBD children, but could not verify '
                             'PersistentVolume ownership (see errors above)'
                         )
+                        analysis['recommendation'] = self._maybe_age_promote(rec, img)
                     elif k8s_check['checked'] and k8s_check['found'] and k8s_check['namespace_active']:
                         analysis['recommendation'] = (
                             f"KEEP - no RBD children, but still referenced by "
@@ -746,6 +818,7 @@ class OdfOpenShiftComparator:
                             f"REVIEW - no RBD children, referenced by PersistentVolume "
                             f"{k8s_check['pv_name']} in orphaned namespace {ns_desc}"
                         )
+                        # Hub PV still claims it — no age promote.
                     else:
                         fencing = self._check_fencing_key_guid(img)
                         if fencing['found'] and fencing['guid_active']:
@@ -759,16 +832,12 @@ class OdfOpenShiftComparator:
                                 f"SAFE TO DELETE - no RBD children, fencing metadata's node "
                                 f"'{fencing['node']}' matches no active GUID"
                             )
-                        elif self.safe_mode:
-                            analysis['recommendation'] = (
+                        else:
+                            rec = (
                                 'REVIEW - no RBD children, no fencing metadata to check - '
                                 'cannot verify guest-cluster ownership'
                             )
-                        else:
-                            analysis['recommendation'] = (
-                                'SAFE TO DELETE - no RBD children, no hub PV claim, '
-                                'no fencing metadata (CL_SAFE=false)'
-                            )
+                            analysis['recommendation'] = self._maybe_age_promote(rec, img)
                 else:
                     analysis['recommendation'] = 'REVIEW - children have no GUID pattern'
 

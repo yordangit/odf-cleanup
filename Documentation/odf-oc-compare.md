@@ -119,7 +119,8 @@ graph TD
 - `_check_csi_snap_k8s_ownership()` - Matches csi-snap UUID against loaded `VolumeSnapshotContent` `snapshotHandle`s
 - `_check_csi_snap_image_meta()` - Reads CSI image-meta `volumesnapshot/namespace` (catches hub OS golden images even if VSC lookup is incomplete); `checked=False` on read failure (fail closed — not treated as “no claim”)
 - `_check_csi_vol_k8s_ownership()` - Matches csi-vol UUID against hub `PersistentVolume` `volumeHandle`s; "not found" is not treated as orphan evidence on `ocpv-tenants` (guest PVs invisible) — fencing still decides then
-- `_recommend_parentless_csi_snap()` - VSC (+ image-meta when `CL_SAFE=true`) into KEEP / REVIEW / SAFE
+- `_recommend_parentless_csi_snap()` - VSC (+ image-meta when `CL_SAFE=true`) into KEEP / REVIEW / SAFE; may age→SAFE
+- `_age_safe_reason()` / `_maybe_age_promote()` - REVIEW→SAFE when birth is before oldest sandbox creation minus 6h
 - `_extract_guid_from_name()` - Generic GUID extraction utility
 
 ### Phase 3: Analysis
@@ -306,18 +307,18 @@ Gated by `CL_SAFE` (default `false`). A descendant found via a resolvable RBD pa
 - **Child-Based Classification:** Determine safety based on child image activity first
 - **KEEP Recommendation:** If any children belong to active namespaces
 - **REVIEW Recommendation:** If children exist but are orphaned
-- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners. Gated by `CL_SAFE` (default `false` = aggressive drain). `CL_POOL` is usually `ocpv-tenants` (guest external ODF); hub OS golden images live on `ocs-storagecluster-cephblockpool` when that pool is scanned:
+- **Zero-Children Case Needs Verification:** Zero RBD children doesn't mean zero owners. Gated by `CL_SAFE` (default `false` = aggressive snaps). `CL_POOL` is usually `ocpv-tenants` (guest external ODF); hub OS golden images live on `ocs-storagecluster-cephblockpool` when that pool is scanned:
   - **Always KEEP** if hub VSC/PV or CSI image-meta names an **active** hub namespace (even when `CL_SAFE=false`)
   - **`CL_SAFE=true` (gated):**
     - **csi-snap:** VSC + image-meta; inactive/unknown claim, unloadable VSC, or unread meta → **REVIEW**; both clear → **SAFE**
-    - **csi-vol:** unloadable PV list or no fencing → **REVIEW**; fencing GUID gone → **SAFE**; fencing GUID active → **REVIEW**
-  - **`CL_SAFE=false` (aggressive, default):**
+  - **`CL_SAFE=false` (default):**
     - **csi-snap:** inactive hub VSC → **REVIEW**; no hub VSC → **SAFE** (guest image-meta does not block)
-    - **csi-vol:** fencing GUID gone → **SAFE**; no fencing / no hub PV → **SAFE**; fencing GUID active → **REVIEW**
+  - **csi-vol (always careful, both modes):** fencing GUID gone → **SAFE**; fencing GUID active → **REVIEW**; no fencing → **REVIEW** (do not brick a live nested disk). Unloadable PV list with `CL_SAFE=true` → **REVIEW**
+  - **Age→SAFE (both modes):** if still **REVIEW**, but image birth is before `(oldest sandbox-{guid}-* creation − 6h)` → **SAFE**. Covers ~5h `create_timestamp` skew; never overrides KEEP, live hub VSC/PV claim, or active fencing. Disabled when no sandbox labs exist.
 - **ERROR / phantom:** live hub VSC/PV claim → **REVIEW**. With `CL_SAFE=true`, unloadable list → **REVIEW**; with `CL_SAFE=false`, unloadable → **SAFE**. Reaper `CL_CLEANUP_LIST` self-heals confirmed phantoms.
 
 #### **Key Point:**
-Default is aggressive for draining when nested labs are gone. Set `CL_SAFE=true` when you need ownership/image-meta gates (nested fedora-class leftovers). Active hub claims still KEEP in both modes.
+Snaps default aggressive for drain; vols never SAFE from “no fencing” alone (only dead fencing GUID or age→SAFE). Set `CL_SAFE=true` for snap ownership/image-meta gates. Active hub claims still KEEP.
 
 ### Empty Lab Verification Decision
 
